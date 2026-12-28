@@ -1,0 +1,138 @@
+{
+  "name": "sensitive-words-detector",
+  "displayName": "敏感词检测",
+  "description": "基于 Aho-Corasick 的工作区敏感词检测插件：诊断高亮、行级增量检测、词库热重载、替换建议与工作区黑名单管理。",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "MIT",
+  "categories": [
+    "Other",
+    "Linters"
+  ],
+  "keywords": [
+    "sensitive words",
+    "敏感词",
+    "lint",
+    "aho-corasick"
+  ],
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "敏感词检测",
+      "properties": {
+        "sensitiveWords.languageModes": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["markdown", "plaintext"],
+          "description": "仅在指定语言模式下启用检测"
+        },
+        "sensitiveWords.wordsFile": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "敏感词词库路径，每行一个敏感词；相对路径按工作区根目录解析"
+        },
+        "sensitiveWords.replacementsFile": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "替换词词库路径，每行格式：敏感词\\t替换词"
+        },
+        "sensitiveWords.severity": {
+          "type": "string",
+          "enum": ["error", "warning", "information", "hint"],
+          "default": "warning",
+          "description": "诊断严重级别"
+        },
+        "sensitiveWords.caseSensitive": {
+          "type": "boolean",
+          "default": false,
+          "description": "敏感词匹配是否区分大小写"
+        },
+        "sensitiveWords.debounceMs": {
+          "type": "number",
+          "default": 200,
+          "description": "文档变更后的增量检测防抖时间"
+        },
+        "sensitiveWords.fullScanThrottleMs": {
+          "type": "number",
+          "default": 1500,
+          "description": "全量扫描的最小间隔"
+        },
+        "sensitiveWords.scanChunkLines": {
+          "type": "number",
+          "default": 200,
+          "description": "全量扫描时每个时间片处理的行数"
+        },
+        "sensitiveWords.scanSliceBudgetMs": {
+          "type": "number",
+          "default": 8,
+          "description": "每个时间片允许占用的最长时间（毫秒），超时让出事件循环"
+        },
+        "sensitiveWords.maxConcurrentScans": {
+          "type": "number",
+          "default": 2,
+          "description": "同时进行的文档扫描任务数上限"
+        },
+        "sensitiveWords.maxDiagnosticsPerDocument": {
+          "type": "number",
+          "default": 1000,
+          "description": "单文档诊断数量上限，超出后截断并在状态栏提示"
+        },
+        "sensitiveWords.maxLongLineSegment": {
+          "type": "number",
+          "default": 10000,
+          "description": "超长行分段扫描阈值（字符数），避免单行处理时间过长"
+        },
+        "sensitiveWords.maxCachedDocuments": {
+          "type": "number",
+          "default": 32,
+          "description": "行缓存保留的文档数上限（LRU），超出淘汰最久未用文档"
+        },
+        "sensitiveWords.enableStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否显示 StatusBar 状态指示器"
+        },
+        "sensitiveWords.watchLexicon": {
+          "type": "boolean",
+          "default": true,
+          "description": "监听词库文件变化并自动重载"
+        }
+      }
+    },
+    "commands": [
+      { "command": "sensitiveWords.showMenu", "title": "敏感词检测：打开菜单", "category": "敏感词检测" },
+      { "command": "sensitiveWords.reloadLexicons", "title": "重新加载词库", "category": "敏感词检测" },
+      { "command": "sensitiveWords.toggleWindowDetection", "title": "切换当前窗口检测开关", "category": "敏感词检测" },
+      { "command": "sensitiveWords.addCurrentWorkspaceToBlacklist", "title": "将当前工作区加入黑名单", "category": "敏感词检测" },
+      { "command": "sensitiveWords.removeWorkspaceFromBlacklist", "title": "从黑名单移除目录", "category": "敏感词检测" },
+      { "command": "sensitiveWords.showBlacklist", "title": "查看黑名单", "category": "敏感词检测" },
+      { "command": "sensitiveWords.clearBlacklist", "title": "清空黑名单", "category": "敏感词检测" },
+      { "command": "sensitiveWords.replaceInCurrentDocument", "title": "按替换词库替换当前文档", "category": "敏感词检测" },
+      { "command": "sensitiveWords.rescanCurrentDocument", "title": "强制全量扫描当前文档", "category": "敏感词检测" },
+      { "command": "sensitiveWords.showOutput", "title": "打开日志输出", "category": "敏感词检测" }
+    ]
+  },
+  "scripts": {
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*",
+    "package": "node esbuild.js && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.0",
+    "@types/vscode": "^1.80.0",
+    "@vscode/vsce": "^2.26.0",
+    "esbuild": "^0.21.0",
+    "typescript": "^5.4.0"
+  }
+}

@@ -1,0 +1,4 @@
+示例敏感词一	替换词甲
+示例敏感词二	替换词乙
+badword	***
+another-bad-word	合规名称

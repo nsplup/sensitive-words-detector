@@ -1,0 +1,5 @@
+示例敏感词一
+示例敏感词二
+badword
+another-bad-word
+测试词条
