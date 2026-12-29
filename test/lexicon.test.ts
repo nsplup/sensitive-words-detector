@@ -1,6 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseWords, parseReplacements, normalizeReplacementMap } from '../src/core/lexicon.ts';
+import { parseWords, parseReplacements, normalizeReplacementMap, replacementMapEquals } from '../src/core/lexicon.ts';
+
+test('replacementMapEquals：逐键比较内容一致', () => {
+  const a = new Map([['词a', '替换1'], ['词b', '替换2']]);
+  assert.equal(replacementMapEquals(a, new Map([['词a', '替换1'], ['词b', '替换2']])), true);
+  assert.equal(replacementMapEquals(a, new Map([['词a', '替换1'], ['词b', '替换3']])), false);
+  assert.equal(replacementMapEquals(a, new Map([['词a', '替换1']])), false);
+  assert.equal(replacementMapEquals(a, new Map([['词a', '替换1'], ['词b', '替换2'], ['词c', 'x']])), false);
+  assert.equal(replacementMapEquals(new Map(), new Map()), true);
+});
 
 test('敏感词解析：空行忽略、trim、去重', () => {
   const r = parseWords('  词A  \n\n词B\n词A\n   \n词C');

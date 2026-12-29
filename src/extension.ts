@@ -9,7 +9,7 @@ import { registerCommands } from './commands.ts';
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const logger = new Logger();
   const blacklistStore = new BlacklistStore(context);
-  const lexiconLoader = new LexiconLoader(logger);
+  const lexiconLoader = new LexiconLoader(context.globalStorageUri, logger);
   const statusBarManager = new StatusBarManager();
   const detector = new DetectorService(
     context,

@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DocumentLineCache,
-  LruTracker,
   applyIncremental,
   canApplyIncremental,
   collectHits,
@@ -292,19 +291,4 @@ test('collectHits：超过上限截断并标记', () => {
   assert.equal(r.hits.length, 1000);
   assert.equal(r.total, 1200);
   assert.equal(r.truncated, true);
-});
-
-test('LruTracker：容量超限淘汰最久未访问的 key', () => {
-  const evicted: string[] = [];
-  const lru = new LruTracker<string>(2, (k) => evicted.push(k));
-  lru.touch('a');
-  lru.touch('b');
-  lru.touch('a'); // a 变为最近使用
-  lru.touch('c'); // 应淘汰 b
-  assert.deepEqual(evicted, ['b']);
-  lru.touch('d'); // 应淘汰 a
-  assert.deepEqual(evicted, ['b', 'a']);
-  lru.delete('d');
-  lru.touch('c');
-  assert.equal(lru.size, 1);
 });

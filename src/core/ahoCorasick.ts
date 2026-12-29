@@ -21,6 +21,13 @@ interface AcNode {
   output: number[];
 }
 
+/** 自动机的扁平序列化结构（用于持久化缓存） */
+export interface SerializedAutomaton {
+  patterns: string[];
+  /** 节点数组：c 为 [字符, 子节点编号] 列表，f 为 fail 指针，o 为合并后的输出模式索引 */
+  nodes: Array<{ c: Array<[string, number]>; f: number; o: number[] }>;
+}
+
 export class AhoCorasick {
   private readonly nodes: AcNode[] = [this.newNode()];
   private readonly patterns: string[];
@@ -54,7 +61,10 @@ export class AhoCorasick {
 
   private insert(pattern: string, index: number): void {
     let node = 0;
-    for (const ch of pattern) {
+    // 按 UTF-16 代码单元拆分，与 search 的 text[i] 保持一致，
+    // 保证含代理对（emoji / CJK 扩展区）的词条可正常匹配
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
       let next = this.nodes[node].children.get(ch);
       if (next === undefined) {
         next = this.nodes.length;
@@ -91,6 +101,38 @@ export class AhoCorasick {
         queue.push(child);
       }
     }
+  }
+
+  /** 序列化为可持久化的扁平结构 */
+  serialize(): SerializedAutomaton {
+    return {
+      patterns: [...this.patterns],
+      nodes: this.nodes.map((n) => ({
+        c: [...n.children],
+        f: n.fail,
+        o: [...n.output],
+      })),
+    };
+  }
+
+  /** 从 serialize 的产物恢复自动机（不重建结构，直接还原字段） */
+  static deserialize(data: SerializedAutomaton): AhoCorasick {
+    const ac = Object.create(AhoCorasick.prototype) as AhoCorasick;
+    (ac as unknown as { patterns: string[] }).patterns = data.patterns;
+    (ac as unknown as { maxPatternLength: number }).maxPatternLength = data.patterns.reduce(
+      (m, p) => (p.length > m ? p.length : m),
+      0
+    );
+    const nodes: AcNode[] =
+      data.nodes.length > 0
+        ? data.nodes.map((n) => ({
+            children: new Map(n.c),
+            fail: n.f,
+            output: [...n.o],
+          }))
+        : [{ children: new Map<string, number>(), fail: 0, output: [] }];
+    (ac as unknown as { nodes: AcNode[] }).nodes = nodes;
+    return ac;
   }
 
   /** 在规范化后的文本上搜索全部匹配（按 end 列升序返回） */

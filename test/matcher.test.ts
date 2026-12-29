@@ -1,6 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AhoCorasick } from '../src/core/ahoCorasick.ts';
+import { createMatcher } from '../src/core/matcher.ts';
+
+test('分段扫描：完全落在重叠区的词条只报一次', () => {
+  // 'verylongword' 拉高 maxLen，使窗口重叠区（11 字符）足以容纳 'bar'（3 字符）
+  const m = createMatcher(['bar', 'verylongword'], false);
+  const text = 'x'.repeat(10) + 'bar' + 'y'.repeat(30);
+  // 'bar' 位于 [10,13)，同时在窗口 [0,21) 与 [10,31) 内，去重后只报一次
+  const segmentHits = m.searchLine(text, 10);
+  assert.equal(segmentHits.length, 1);
+  assert.deepEqual(segmentHits[0], { start: 10, end: 13, word: 'bar' });
+});
+
+test('含代理对的词条可正常匹配（emoji / CJK 扩展区）', () => {
+  const ac = new AhoCorasick(['😀', '𠀀𠀁']);
+  assert.deepEqual(hits(ac, 'hi 😀 ok'), [{ start: 3, end: 5, word: '😀' }]);
+  assert.deepEqual(hits(ac, '前𠀀𠀁后'), [{ start: 1, end: 5, word: '𠀀𠀁' }]);
+  assert.equal(hits(ac, '没有目标词').length, 0);
+});
 
 /** 按搜索返回顺序（end 升序）整理期望值 */
 function hits(ac: AhoCorasick, text: string): Array<{ start: number; end: number; word: string }> {

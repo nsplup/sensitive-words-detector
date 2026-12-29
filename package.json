@@ -3,7 +3,8 @@
   "displayName": "敏感词检测",
   "description": "基于 Aho-Corasick 的工作区敏感词检测插件：诊断高亮、行级增量检测、词库热重载、替换建议与工作区黑名单管理。",
   "version": "0.1.0",
-  "publisher": "local",
+  "publisher": "nsplup",
+  "repository": "https://github.com/nsplup/sensitive-words-detector",
   "private": true,
   "license": "MIT",
   "categories": [
@@ -36,14 +37,14 @@
         "sensitiveWords.wordsFile": {
           "type": "string",
           "default": "",
-          "scope": "resource",
-          "description": "敏感词词库路径，每行一个敏感词；相对路径按工作区根目录解析"
+          "scope": "window",
+          "description": "敏感词词库路径（仅支持绝对路径；相对路径将被忽略），每行一个敏感词"
         },
         "sensitiveWords.replacementsFile": {
           "type": "string",
           "default": "",
-          "scope": "resource",
-          "description": "替换词词库路径，每行格式：敏感词\\t替换词"
+          "scope": "window",
+          "description": "替换词词库路径（仅支持绝对路径；相对路径将被忽略），每行格式：敏感词\\t替换词"
         },
         "sensitiveWords.severity": {
           "type": "string",
@@ -126,7 +127,7 @@
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*",
-    "package": "node esbuild.js && vsce package --no-dependencies"
+    "package": "node esbuild.js --production && vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.12.0",

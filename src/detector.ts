@@ -9,11 +9,13 @@ import {
 } from './core/lineCache.ts';
 import type { ChangeSpec, HitItem, LineMatch } from './core/lineCache.ts';
 import { normalizeDir } from './core/blacklist.ts';
+import { replacementMapEquals } from './core/lexicon.ts';
 import type { ExtensionConfig } from './config.ts';
 import { loadConfig } from './config.ts';
 import type { Logger } from './logger.ts';
 import type { BlacklistStore } from './blacklistStore.ts';
 import type { FolderLexicon, LexiconLoader } from './lexiconLoader.ts';
+import { GLOBAL_LEXICON_KEY } from './lexiconLoader.ts';
 import type { StatusBarManager } from './statusBar.ts';
 import type { ScanToken } from './scheduler.ts';
 import { ScanScheduler } from './scheduler.ts';
@@ -43,8 +45,9 @@ export class DetectorService implements vscode.Disposable {
   /** folderKey → FolderLexicon */
   private lexicons = new Map<string, FolderLexicon>();
   private watchers: vscode.FileSystemWatcher[] = [];
+  /** 上次创建 watcher 时监听的词库路径集合（规范化键），用于跳过无变化重建 */
+  private lastWatchedKeys: Set<string> | null = null;
   private listeners: vscode.Disposable[] = [];
-  private suspended = false;
   /** 当前窗口检测开关（仅内存态，不持久化；每个窗口独立的扩展宿主各有一份） */
   private windowEnabled = true;
   private rescanTimer: ReturnType<typeof setTimeout> | null = null;
@@ -60,21 +63,22 @@ export class DetectorService implements vscode.Disposable {
   ) {
     this.diagnosticCollection = vscode.languages.createDiagnosticCollection('sensitiveWords');
     this.scheduler = new ScanScheduler(loadConfig().maxConcurrentScans, logger);
+    // 黑名单变化由事件驱动：命令层只负责增删，联动逻辑统一在此处理
+    this.context.subscriptions.push(
+      blacklist.onDidChange((change) => {
+        if (change.added) {
+          this.handleFolderBlacklisted(change.added);
+        } else if (change.removed || change.cleared) {
+          void this.handleFolderUnblacklisted();
+        }
+      })
+    );
   }
 
   // ==================== 生命周期 ====================
 
-  /** 激活：黑名单命中则只保留黑名单管理与状态栏，不启动检测服务 */
+  /** 激活：词库照常加载并注册监听；黑名单仅在 isDocumentEnabled 按 folder 过滤 */
   async initialize(): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (folders.length > 0 && folders.every((f) => this.blacklist.isBlacklisted(f.uri.fsPath))) {
-      this.suspended = true;
-      this.statusBar.setVisible(loadConfig().enableStatusBar);
-      this.updateStatusBar();
-      this.logger.info('所有工作区目录均在黑名单中：不加载词库、不注册文档监听，仅保留黑名单管理');
-      return;
-    }
-    this.suspended = false;
     this.statusBar.setVisible(loadConfig().enableStatusBar);
     await this.reloadLexicons();
     this.registerListeners();
@@ -84,25 +88,6 @@ export class DetectorService implements vscode.Disposable {
     }
     this.updateStatusBar();
     this.logger.info('敏感词检测服务已启动');
-  }
-
-  /** 全部目录被加入黑名单后挂起；移除后恢复 */
-  async suspend(): Promise<void> {
-    if (this.suspended) return;
-    this.suspended = true;
-    this.scheduler.cancelAll();
-    this.clearAllCachesAndDiagnostics();
-    this.disposeWatchers();
-    this.disposeListeners();
-    this.clearPending();
-    this.updateStatusBar();
-    this.logger.info('检测服务已挂起');
-  }
-
-  async resume(): Promise<void> {
-    if (!this.suspended) return;
-    this.logger.info('黑名单变化，尝试恢复检测服务');
-    await this.initialize();
   }
 
   dispose(): void {
@@ -125,7 +110,6 @@ export class DetectorService implements vscode.Disposable {
   }
 
   isDocumentEnabled(doc: vscode.TextDocument): boolean {
-    if (this.suspended) return false;
     if (!this.windowEnabled) return false;
     if (doc.uri.scheme !== 'file' && doc.uri.scheme !== 'untitled') return false;
     // 不强制要求文档属于某个工作区目录（未命名/外部文件也可检测）；
@@ -142,24 +126,9 @@ export class DetectorService implements vscode.Disposable {
   }
 
   getLexiconForDocument(doc: vscode.TextDocument): FolderLexicon | null {
-    const folder = this.getFolderForDocument(doc);
-    if (folder) {
-      return this.lexicons.get(normalizeDir(folder.uri.fsPath)) ?? null;
-    }
-    // 文档不属于任何工作区目录（未命名/外部文件）：
-    // 回退到第一个未禁用且词库就绪的目录
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    for (const f of folders) {
-      if (this.blacklist.isBlacklisted(f.uri.fsPath)) continue;
-      const lex = this.lexicons.get(normalizeDir(f.uri.fsPath));
-      if (lex && lex.status === 'ready') return lex;
-    }
-    return null;
-  }
-
-  /** 按活动文档聚合状态（无活动文档时返回整体状态） */
-  isSuspended(): boolean {
-    return this.suspended;
+    // 词库为全局唯一条目，只从全局配置加载，与文档所属工作区无关
+    void doc;
+    return this.lexicons.get(GLOBAL_LEXICON_KEY) ?? null;
   }
 
   /** 当前窗口检测开关状态 */
@@ -197,45 +166,41 @@ export class DetectorService implements vscode.Disposable {
     return [...this.lexicons.values()];
   }
 
-  isScanning(uri: vscode.Uri): boolean {
-    return this.scanningUris.has(uri.toString());
-  }
-
-  getCacheFor(uri: vscode.Uri): DocumentLineCache | null {
-    return this.caches.get(uri.toString()) ?? null;
-  }
-
   // ==================== 词库 ====================
 
-  /** 重新加载全部目录的词库（黑名单目录也加载，仅标记 disabled 供展示）；成功后失效缓存并节流重扫 */
+  /**
+   * 重新加载全局词库（词库只从全局配置加载，与工作区无关）。
+   * 成功后失效缓存并节流重扫。
+   */
   async reloadLexicons(): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    const next = new Map<string, FolderLexicon>();
-    for (const folder of folders) {
-      const cfg = loadConfig(folder.uri);
-      const lex = await this.lexiconLoader.loadFolder(folder.uri, cfg);
-      lex.disabled = this.blacklist.isBlacklisted(folder.uri.fsPath);
-      next.set(lex.folderKey, lex);
-      if (lex.status === 'ready') {
-        this.logger.info(
-          `词库就绪：${folder.name}，${lex.wordCount} 词条，${
-            lex.replacementMap.size > 0 ? `${lex.replacementMap.size} 条替换规则` : '无替换词库'
-          }${lex.disabled ? '（目录已禁用，仅保留词库信息）' : ''}`
-        );
-      } else if (lex.status === 'error') {
-        this.logger.error(`词库错误：${lex.errorMessage ?? '未知错误'}`);
-      }
+    const cfg = loadConfig();
+    const lex = await this.lexiconLoader.load(cfg);
+    const next = new Map<string, FolderLexicon>([[lex.folderKey, lex]]);
+    if (lex.status === 'ready') {
+      this.logger.info(
+        `词库就绪：${lex.wordCount} 词条，${
+          lex.replacementMap.size > 0 ? `${lex.replacementMap.size} 条替换规则` : '无替换词库'
+        }`
+      );
+    } else if (lex.status === 'error') {
+      this.logger.error(`词库错误：${lex.errorMessage ?? '未知错误'}`);
     }
     const changed =
       next.size !== this.lexicons.size ||
-      [...next].some(([key, lex]) => {
+      [...next].some(([key, l]) => {
         const old = this.lexicons.get(key);
-        return !old || old.matcher !== lex.matcher || old.wordCount !== lex.wordCount;
+        return (
+          !old ||
+          old.matcher !== l.matcher ||
+          old.wordCount !== l.wordCount ||
+          !replacementMapEquals(old.replacementMap, l.replacementMap)
+        );
       });
     this.lexicons = next;
     this.refreshWatchers();
-    if (changed || this.caches.size > 0) {
-      // 词库重载：清空所有文档缓存并触发节流全量重扫
+    if (changed) {
+      // 词库内容变化：清空所有文档缓存并触发节流全量重扫；
+      // 未变化时保留缓存，避免无谓重扫
       this.clearAllCachesAndDiagnostics();
       this.throttledRescanAll();
     }
@@ -365,10 +330,16 @@ export class DetectorService implements vscode.Disposable {
 
   // ==================== 全量扫描 ====================
 
-  /** 强制全量重扫当前文档（rescanCurrentDocument 命令） */
+  /** 强制全量重扫当前文档（rescanCurrentDocument 命令）；未启用检测的文档给出提示 */
   rescanCurrentDocument(editor: vscode.TextEditor | undefined): void {
     if (!editor) {
       void vscode.window.showInformationMessage('没有活动编辑器');
+      return;
+    }
+    if (!this.isDocumentEnabled(editor.document)) {
+      void vscode.window.showInformationMessage(
+        '当前文档未启用敏感词检测（可能因黑名单、语言模式或检测开关限制）'
+      );
       return;
     }
     this.scheduleFullScan(editor.document, true);
@@ -406,6 +377,7 @@ export class DetectorService implements vscode.Disposable {
     if (this.disposed) return;
     if (!force && !this.isDocumentEnabled(doc)) return;
     const key = doc.uri.toString();
+    const startVersion = doc.version;
     this.scheduler.submit(key, async (token: ScanToken) => {
       const lex = this.getLexiconForDocument(doc);
       if (!lex || !lex.matcher || lex.wordCount === 0) return;
@@ -413,7 +385,7 @@ export class DetectorService implements vscode.Disposable {
       this.scanningUris.add(key);
       this.updateStatusBar();
       const t0 = Date.now();
-      const tempCache = new DocumentLineCache(doc.version);
+      const tempCache = new DocumentLineCache(startVersion);
       let chunkCount = 0;
       let cancelled = false;
       for (let start = 0; start < doc.lineCount; start += cfg.scanChunkLines) {
@@ -437,6 +409,14 @@ export class DetectorService implements vscode.Disposable {
         this.scanningUris.delete(key);
         this.updateStatusBar();
         this.logger.info(`全量扫描被取消：${key}`);
+        return;
+      }
+      if (doc.version !== startVersion) {
+        // 扫描期间文档被编辑：分片读取的文本跨越多个版本，结果为混合状态。
+        // 丢弃本次结果，交由变更事件的防抖/增量路径自然回退全量扫描
+        this.scanningUris.delete(key);
+        this.updateStatusBar();
+        this.logger.info(`全量扫描期间文档已变更（v${startVersion} → v${doc.version}），丢弃结果：${key}`);
         return;
       }
       this.caches.set(key, tempCache);
@@ -472,7 +452,7 @@ export class DetectorService implements vscode.Disposable {
     cache.truncated = result.truncated;
     const diagnostics: vscode.Diagnostic[] = [];
     for (const hit of result.hits) {
-      diagnostics.push(this.makeDiagnostic(hit, lex));
+      diagnostics.push(this.makeDiagnostic(hit, lex, cfg));
     }
     this.diagnosticCollection.set(doc.uri, diagnostics);
     if (result.truncated) {
@@ -481,8 +461,11 @@ export class DetectorService implements vscode.Disposable {
     this.updateStatusBar();
   }
 
-  private makeDiagnostic(hit: HitItem, lex: FolderLexicon): vscode.Diagnostic {
-    const cfg = loadConfig();
+  private makeDiagnostic(
+    hit: HitItem,
+    lex: FolderLexicon,
+    cfg: ExtensionConfig
+  ): vscode.Diagnostic {
     const display = lex.displayWords.get(hit.word) ?? hit.word;
     const diagnostic = new vscode.Diagnostic(
       new vscode.Range(hit.line, hit.startCol, hit.line, hit.endCol),
@@ -502,7 +485,7 @@ export class DetectorService implements vscode.Disposable {
     const doc = editor.document;
     const lex = this.getLexiconForDocument(doc);
     if (!lex || lex.status !== 'ready' || !lex.matcher) {
-      void vscode.window.showInformationMessage('当前文档不可检测：词库未就绪或工作区被禁用');
+      void vscode.window.showInformationMessage('当前文档不可检测：词库未就绪或目录在黑名单中');
       return 0;
     }
     const cfg = loadConfig(this.getFolderForDocument(doc)?.uri);
@@ -545,14 +528,13 @@ export class DetectorService implements vscode.Disposable {
 
   // ==================== 黑名单联动 ====================
 
-  /** 目录加入黑名单：取消进行中的扫描、清理该目录的缓存与诊断；词库信息保留并标记禁用 */
+  /**
+   * 目录加入黑名单：取消进行中的扫描、清理该目录的缓存与诊断。
+   * 词库为全局条目，与目录无关，无需标记禁用。
+   */
   handleFolderBlacklisted(fsPath: string): void {
     const folderKey = normalizeDir(fsPath);
-    const lex = this.lexicons.get(folderKey);
-    if (lex) {
-      lex.disabled = true;
-    }
-    for (const [uri, cache] of [...this.caches]) {
+    for (const [uri] of [...this.caches]) {
       const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri);
       if (!doc) continue;
       const folder = this.getFolderForDocument(doc);
@@ -563,11 +545,10 @@ export class DetectorService implements vscode.Disposable {
         this.diagnosticCollection.delete(vscode.Uri.parse(uri));
       }
     }
-    this.refreshWatchers();
     this.updateStatusBar();
   }
 
-  /** 黑名单移除后：重建词库映射并全量重扫该目录文档 */
+  /** 黑名单移除后：重载词库并全量重扫已打开文档 */
   async handleFolderUnblacklisted(): Promise<void> {
     await this.reloadLexicons();
     for (const doc of vscode.workspace.textDocuments) {
@@ -578,24 +559,8 @@ export class DetectorService implements vscode.Disposable {
     this.updateStatusBar();
   }
 
-  /** 全部目录都在黑名单中时挂起检测服务 */
-  async suspendIfAllBlacklisted(): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (folders.length > 0 && folders.every((f) => this.blacklist.isBlacklisted(f.uri.fsPath))) {
-      await this.suspend();
-    }
-  }
-
   async onWorkspaceFoldersChanged(): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (folders.length > 0 && folders.every((f) => this.blacklist.isBlacklisted(f.uri.fsPath))) {
-      await this.suspend();
-      return;
-    }
-    if (this.suspended) {
-      await this.resume();
-      return;
-    }
+    // 词库为全局加载，与工作区无关；这里仅刷新状态（词库文件路径不变则无副作用）
     await this.reloadLexicons();
     this.updateStatusBar();
   }
@@ -623,45 +588,66 @@ export class DetectorService implements vscode.Disposable {
     this.refreshWatchers();
   }
 
-  /** 按"目录 + 配置的词库路径"重建 FileSystemWatcher */
+  /** Windows 下路径大小写不敏感，统一转小写比较 */
+  private static normalizeFsKey(p: string): string {
+    return process.platform === 'win32' ? p.toLowerCase() : p;
+  }
+
+  /**
+   * 按全局词库文件创建 FileSystemWatcher（与工作区解耦）：
+   * 监听词库所在目录 + 文件名，词库在工作区内外均可被监听。
+   * 监听目标集合未变化时跳过重建；watcher 生命周期由 disposeWatchers 统一管理。
+   */
   refreshWatchers(): void {
-    this.disposeWatchers();
-    if (!loadConfig().watchLexicon) return;
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    for (const folder of folders) {
-      const cfg = loadConfig(folder.uri);
-      for (const configured of [cfg.wordsFile, cfg.replacementsFile]) {
-        const uri = this.lexiconLoader.resolveFileUri(folder.uri, configured);
-        if (!uri) continue;
-        const rel = path.relative(folder.uri.fsPath, uri.fsPath);
-        if (rel.startsWith('..') || path.isAbsolute(rel)) {
-          // 词库在工作区外，无法用 RelativePattern 监听
-          this.logger.info(`词库在工作区外，跳过监听：${uri.fsPath}`);
-          continue;
-        }
-        const watcher = vscode.workspace.createFileSystemWatcher(
-          new vscode.RelativePattern(folder, rel)
-        );
-        const handler = (changed: vscode.Uri) => {
-          if (changed.fsPath !== uri.fsPath) return;
-          const tkey = uri.fsPath;
-          const prev = this.lexiconTimers.get(tkey);
-          if (prev) clearTimeout(prev);
-          this.lexiconTimers.set(
-            tkey,
-            setTimeout(() => {
-              this.lexiconTimers.delete(tkey);
-              this.logger.info(`词库文件变化，防抖重载：${changed.fsPath}`);
-              void this.reloadLexicons();
-            }, LEXICON_WATCH_DEBOUNCE_MS)
-          );
-        };
-        watcher.onDidChange(handler);
-        watcher.onDidCreate(handler);
-        watcher.onDidDelete(handler);
-        this.watchers.push(watcher);
-        this.context.subscriptions.push(watcher);
+    const uris: vscode.Uri[] = [];
+    for (const lex of this.lexiconStates) {
+      for (const uri of [lex.wordsUri, lex.replacementsUri]) {
+        if (uri) uris.push(uri);
       }
+    }
+    const watchOn = loadConfig().watchLexicon;
+    const nextKeys = new Set(
+      uris.map((u) => DetectorService.normalizeFsKey(u.fsPath))
+    );
+    const expectKeys = watchOn ? nextKeys : new Set<string>();
+    const expectCount = watchOn ? nextKeys.size : 0;
+    if (
+      this.lastWatchedKeys !== null &&
+      this.lastWatchedKeys.size === expectKeys.size &&
+      [...expectKeys].every((k) => this.lastWatchedKeys!.has(k)) &&
+      this.watchers.length === expectCount
+    ) {
+      return; // 监听目标与配置均未变化，跳过重建
+    }
+    this.disposeWatchers();
+    this.lastWatchedKeys = expectKeys;
+    if (!watchOn) return;
+    for (const uri of uris) {
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(
+          vscode.Uri.file(path.dirname(uri.fsPath)),
+          path.basename(uri.fsPath)
+        )
+      );
+      const watchedKey = DetectorService.normalizeFsKey(uri.fsPath);
+      const handler = (changed: vscode.Uri) => {
+        if (DetectorService.normalizeFsKey(changed.fsPath) !== watchedKey) return;
+        const tkey = watchedKey;
+        const prev = this.lexiconTimers.get(tkey);
+        if (prev) clearTimeout(prev);
+        this.lexiconTimers.set(
+          tkey,
+          setTimeout(() => {
+            this.lexiconTimers.delete(tkey);
+            this.logger.info(`词库文件变化，防抖重载：${changed.fsPath}`);
+            void this.reloadLexicons();
+          }, LEXICON_WATCH_DEBOUNCE_MS)
+        );
+      };
+      watcher.onDidChange(handler);
+      watcher.onDidCreate(handler);
+      watcher.onDidDelete(handler);
+      this.watchers.push(watcher);
     }
   }
 
@@ -678,14 +664,27 @@ export class DetectorService implements vscode.Disposable {
     this.caches.set(key, cache);
     const max = loadConfig().maxCachedDocuments;
     while (this.caches.size > max) {
-      const oldest = this.caches.keys().next();
-      if (oldest.done) break;
-      const oldKey = oldest.value;
-      this.caches.delete(oldKey);
-      this.diagnosticCollection.delete(vscode.Uri.parse(oldKey));
-      this.scanningUris.delete(oldKey);
-      this.logger.info(`行缓存超过上限，LRU 淘汰：${oldKey}`);
+      const victim = this.findEvictCandidate();
+      if (victim === null) break;
+      this.caches.delete(victim);
+      this.diagnosticCollection.delete(vscode.Uri.parse(victim));
+      this.scanningUris.delete(victim);
+      this.logger.info(`行缓存超过上限，LRU 淘汰：${victim}`);
     }
+  }
+
+  /**
+   * 淘汰候选：优先返回最久未用的"已关闭文档"缓存键，
+   * 保留打开文档的缓存以维持诊断与状态栏一致；全部为打开文档时返回最旧的。
+   */
+  private findEvictCandidate(): string | null {
+    let oldestOpen: string | null = null;
+    for (const k of this.caches.keys()) {
+      const isOpen = vscode.workspace.textDocuments.some((d) => d.uri.toString() === k);
+      if (!isOpen) return k;
+      if (oldestOpen === null) oldestOpen = k;
+    }
+    return oldestOpen;
   }
 
   private clearDocument(uri: vscode.Uri): void {
@@ -725,40 +724,27 @@ export class DetectorService implements vscode.Disposable {
   }
 
   private computeStatusBarState() {
-    if (this.suspended) {
-      return { kind: 'disabled' as const };
-    }
     if (!this.windowEnabled) {
-      return {
-        kind: 'disabled' as const,
-        textOverride: '$(eye-closed) 已关闭',
-        tooltipOverride: '当前窗口检测已关闭',
-      };
+      return { kind: 'disabled' as const };
     }
     const editor = vscode.window.activeTextEditor;
     const cfg = loadConfig();
     const lexDetail = this.lexiconDetailText();
     if (!editor) {
-      // 无活动文档：聚合状态
-      const anyReady = this.lexiconStates.some((l) => l.status === 'ready');
-      if (!anyReady) {
-        const hasError = this.lexiconStates.some((l) => l.status === 'error');
-        return hasError
-          ? { kind: 'lexiconError' as const, detail: lexDetail }
-          : { kind: 'unconfigured' as const, detail: lexDetail };
-      }
-      return { kind: 'clean' as const, detail: lexDetail };
+      // 无活动文档：不显示状态指示器
+      return { kind: 'hidden' as const };
     }
     const doc = editor.document;
     const folder = this.getFolderForDocument(doc);
     // 不属于任何工作区目录的文档不再视为"不适用"，仅黑名单目录禁用
     if (folder && this.blacklist.isBlacklisted(folder.uri.fsPath)) {
       return {
-        kind: 'disabled' as const,
+        kind: 'blacklisted' as const,
         tooltipOverride: `工作区目录「${folder.name}」在黑名单中，检测已禁用`,
       };
     }
     if (!cfg.languageModes.includes(doc.languageId)) {
+      // 语言不适用：不显示状态指示器
       return { kind: 'notApplicable' as const, detail: lexDetail };
     }
     const lex = this.getLexiconForDocument(doc);
@@ -791,9 +777,7 @@ export class DetectorService implements vscode.Disposable {
     const parts: string[] = [`语言模式：${cfg.languageModes.join(', ')}`];
     for (const lex of this.lexiconStates) {
       if (lex.status === 'ready') {
-        parts.push(
-          `词库：${lex.wordsFileLabel}（${lex.wordCount} 词条）${lex.disabled ? '【目录已禁用】' : ''}`
-        );
+        parts.push(`词库：${lex.wordsFileLabel}（${lex.wordCount} 词条）`);
       } else if (lex.status === 'error' && lex.errorMessage) {
         parts.push(`错误：${lex.errorMessage}`);
       }

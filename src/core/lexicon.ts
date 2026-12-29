@@ -107,3 +107,12 @@ export function normalizeReplacementMap(
   }
   return out;
 }
+
+/** 逐键比较两个替换映射内容是否一致（词库重载后判断是否需要重扫） */
+export function replacementMapEquals(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}

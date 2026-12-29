@@ -63,10 +63,13 @@ export interface ChangeSpec {
   isEmpty: boolean;
 }
 
-/** 计算替换/插入文本中的换行符数量 */
+/** 计算替换/插入文本中的换行符数量（循环计数，避免 split 临时数组） */
 export function newLineCountOf(text: string): number {
-  if (text.length === 0) return 0;
-  return text.split('\n').length - 1;
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10 /* \n */) n++;
+  }
+  return n;
 }
 
 /** 单个变更导致的行号偏移量 */
@@ -211,47 +214,4 @@ export function collectHits(cache: DocumentLineCache, max: number): CollectResul
     return { hits: items.slice(0, limit), total, truncated: true };
   }
   return { hits: items, total, truncated: false };
-}
-
-/**
- * 简单 LRU 跟踪器：容量超限时淘汰最久未访问的 key。
- */
-export class LruTracker<K> {
-  private order = new Map<K, true>();
-  private capacity: number;
-  private onEvict: (key: K) => void;
-
-  constructor(capacity: number, onEvict: (key: K) => void) {
-    this.capacity = Math.max(1, capacity);
-    this.onEvict = onEvict;
-  }
-
-  touch(key: K): void {
-    if (this.order.has(key)) {
-      this.order.delete(key);
-    }
-    this.order.set(key, true);
-    this.evictOverflow();
-  }
-
-  delete(key: K): void {
-    this.order.delete(key);
-  }
-
-  clear(): void {
-    this.order.clear();
-  }
-
-  get size(): number {
-    return this.order.size;
-  }
-
-  private evictOverflow(): void {
-    while (this.order.size > this.capacity) {
-      const oldest = this.order.keys().next();
-      if (oldest.done) break;
-      this.order.delete(oldest.value);
-      this.onEvict(oldest.value);
-    }
-  }
 }

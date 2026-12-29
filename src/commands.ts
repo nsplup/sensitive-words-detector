@@ -55,8 +55,9 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
       const items: vscode.QuickPickItem[] = [];
       const editor = vscode.window.activeTextEditor;
       const folder = currentFolder(deps);
+      // 无所属工作区目录的文档（untitled/外部文件）不受黑名单影响
       const folderBlacklisted =
-        !folder || deps.blacklist.isBlacklisted(folder.uri.fsPath);
+        folder !== undefined && deps.blacklist.isBlacklisted(folder.uri.fsPath);
       const choices = new Map<string, () => void>();
 
       const add = (label: string, fn: () => void) => {
@@ -134,9 +135,6 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
           return;
         }
         deps.blacklist.add(folder.uri.fsPath);
-        deps.detector.handleFolderBlacklisted(folder.uri.fsPath);
-        // 全部目录都被禁用时挂起检测服务
-        await deps.detector.suspendIfAllBlacklisted();
         void vscode.window.showInformationMessage(
           `已将「${folder.name}」加入黑名单，该目录的检测已禁用`
         );
@@ -157,11 +155,6 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
         });
         if (!picked) return;
         deps.blacklist.remove(picked);
-        if (deps.detector.isSuspended()) {
-          await deps.detector.resume();
-        } else {
-          await deps.detector.handleFolderUnblacklisted();
-        }
         void vscode.window.showInformationMessage('已从黑名单移除，检测已恢复');
       }
     ),
@@ -183,11 +176,6 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
       if (!picked) return;
       if (picked.description) {
         deps.blacklist.remove(picked.description);
-        if (deps.detector.isSuspended()) {
-          await deps.detector.resume();
-        } else {
-          await deps.detector.handleFolderUnblacklisted();
-        }
         void vscode.window.showInformationMessage('已从黑名单移除，检测已恢复');
       } else {
         void vscode.commands.executeCommand('sensitiveWords.clearBlacklist');
@@ -207,11 +195,6 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
       );
       if (confirm !== '清空') return;
       deps.blacklist.clear();
-      if (deps.detector.isSuspended()) {
-        await deps.detector.resume();
-      } else {
-        await deps.detector.handleFolderUnblacklisted();
-      }
       void vscode.window.showInformationMessage('黑名单已清空');
     }),
 

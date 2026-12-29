@@ -1,8 +1,14 @@
 import * as vscode from 'vscode';
 
 export type DetectorStatusKind =
+  /** 当前窗口检测已关闭（原 disabled 语义让位给"已关闭"） */
   | 'disabled'
+  /** 当前工作区目录在黑名单中（独立状态，不再借用 disabled） */
+  | 'blacklisted'
+  /** 当前文档语言不适用：不显示状态指示器 */
   | 'notApplicable'
+  /** 无活动文档：不显示状态指示器 */
+  | 'hidden'
   | 'unconfigured'
   | 'lexiconError'
   | 'scanning'
@@ -22,8 +28,10 @@ export interface StatusBarState {
 }
 
 const TEXT_BY_KIND: Record<DetectorStatusKind, string> = {
-  disabled: '$(eye-closed) 已禁用',
-  notApplicable: '$(eye-closed) 不适用',
+  disabled: '$(eye-closed) 已关闭',
+  blacklisted: '$(eye-closed) 已禁用',
+  notApplicable: '',
+  hidden: '',
   unconfigured: '$(wrench) 无可用配置',
   lexiconError: '$(wrench) 初始化失败',
   scanning: '$(sync~spin) 正在检测敏感词',
@@ -43,6 +51,11 @@ export class StatusBarManager implements vscode.Disposable {
   }
 
   update(state: StatusBarState): void {
+    // 语言不适用 / 无活动文档：不再显示状态指示器
+    if (state.kind === 'notApplicable' || state.kind === 'hidden') {
+      this.item.hide();
+      return;
+    }
     let text = state.textOverride ?? TEXT_BY_KIND[state.kind];
     if (
       !state.textOverride &&
@@ -80,9 +93,13 @@ export class StatusBarManager implements vscode.Disposable {
     if (state.tooltipOverride) return state.tooltipOverride;
     switch (state.kind) {
       case 'disabled':
-        return '当前工作区处于黑名单中，敏感词检测已禁用';
+        return '当前窗口检测已关闭';
+      case 'blacklisted':
+        return '当前工作区目录在黑名单中，敏感词检测已禁用';
       case 'notApplicable':
         return '当前语言不在启用列表中';
+      case 'hidden':
+        return '无活动文档';
       case 'unconfigured':
         return '未设置词库或词库为空';
       case 'lexiconError':

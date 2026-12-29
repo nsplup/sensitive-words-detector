@@ -1,14 +1,19 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
-import { createMatcher } from './core/matcher.ts';
+import { AhoCorasick } from './core/ahoCorasick.ts';
+import { normalizeWords, matcherFromAutomaton } from './core/matcher.ts';
 import type { LexiconMatcher } from './core/matcher.ts';
 import { parseReplacements, parseWords, normalizeReplacementMap } from './core/lexicon.ts';
+import { MatcherCacheStore } from './matcherCacheStore.ts';
+import type { MatcherCacheKey } from './matcherCacheStore.ts';
 import type { Logger } from './logger.ts';
 
 export type LexiconStatus = 'unconfigured' | 'ready' | 'error';
 
+/** 全局词库条目的固定 key（词库不再按工作区目录加载） */
+export const GLOBAL_LEXICON_KEY = '__global__';
+
 export interface FolderLexicon {
-  /** 规范化后的文件夹路径 */
+  /** 词库条目标识（全局词库固定为 GLOBAL_LEXICON_KEY） */
   folderKey: string;
   wordsUri: vscode.Uri | null;
   replacementsUri: vscode.Uri | null;
@@ -23,8 +28,6 @@ export interface FolderLexicon {
   errorMessage: string | null;
   /** 供 StatusBar 展示的词库路径描述 */
   wordsFileLabel: string;
-  /** 目录是否在黑名单中（仅影响展示与启用判断，词库信息仍保留） */
-  disabled: boolean;
 }
 
 interface MatcherCacheEntry {
@@ -34,38 +37,48 @@ interface MatcherCacheEntry {
 
 /**
  * 词库加载器：
- * - 每个 workspace folder 独立加载；
- * - 自动机按 {路径, mtime, caseSensitive} 缓存，词库未变不重建；
+ * - 词库只从全局配置加载（与工作区无关），仅接受绝对路径，相对路径直接跳出；
+ * - 自动机按 {路径, mtime, caseSensitive} 缓存（内存热缓存 + globalStorage 持久化），
+ *   词库未变不重建；
  * - 加载失败不抛异常，返回 error 状态，保留旧词库由调用方决定。
  */
 export class LexiconLoader {
-  /** 自动机构建缓存，容量很小（多根工作区场景） */
+  /** 自动机构建内存缓存（L1 热缓存，容量很小） */
   private readonly matcherCache = new Map<string, MatcherCacheEntry>();
+  /** 自动机持久化缓存（L2，跨窗口重启有效） */
+  private readonly persistentCache: MatcherCacheStore | null;
 
-  constructor(private readonly logger: Logger) {}
-
-  /** 解析配置路径；相对路径按 folder 解析，无 folder 的相对路径返回 null */
-  resolveFileUri(folder: vscode.Uri | undefined, configured: string): vscode.Uri | null {
-    const trimmed = configured.trim();
-    if (trimmed.length === 0) return null;
-    if (path.isAbsolute(trimmed)) {
-      return vscode.Uri.file(trimmed);
-    }
-    if (!folder) {
-      this.logger.warn('词库路径为相对路径且当前无工作区，跳过加载');
-      return null;
-    }
-    return vscode.Uri.joinPath(folder, trimmed);
+  constructor(
+    globalStorageUri: vscode.Uri | undefined,
+    private readonly logger: Logger
+  ) {
+    this.persistentCache = globalStorageUri
+      ? new MatcherCacheStore(globalStorageUri, logger)
+      : null;
   }
 
-  /** 加载单个工作区目录的词库。失败时返回 error 状态（含错误信息） */
-  async loadFolder(
-    folder: vscode.Uri,
-    config: { wordsFile: string; replacementsFile: string; caseSensitive: boolean }
-  ): Promise<FolderLexicon> {
-    const folderKey = path.resolve(folder.fsPath);
+  /**
+   * 解析配置路径：仅接受绝对路径；相对路径（无论有无工作区）直接跳出。
+   * 返回 null 表示该路径不可用。
+   */
+  resolveFileUri(configured: string): vscode.Uri | null {
+    const trimmed = configured.trim();
+    if (trimmed.length === 0) return null;
+    if (!/^[a-zA-Z]:[\\/]/.test(trimmed) && trimmed[0] !== '/' && trimmed[0] !== '\\') {
+      this.logger.warn(`词库路径为相对路径，已跳过（仅支持绝对路径）：${trimmed}`);
+      return null;
+    }
+    return vscode.Uri.file(trimmed);
+  }
+
+  /** 加载全局词库。失败时返回 error 状态（含错误信息） */
+  async load(config: {
+    wordsFile: string;
+    replacementsFile: string;
+    caseSensitive: boolean;
+  }): Promise<FolderLexicon> {
     const base: FolderLexicon = {
-      folderKey,
+      folderKey: GLOBAL_LEXICON_KEY,
       wordsUri: null,
       replacementsUri: null,
       wordCount: 0,
@@ -75,12 +88,11 @@ export class LexiconLoader {
       status: 'unconfigured',
       errorMessage: null,
       wordsFileLabel: '',
-      disabled: false,
     };
 
-    const wordsUri = this.resolveFileUri(folder, config.wordsFile);
+    const wordsUri = this.resolveFileUri(config.wordsFile);
     if (!wordsUri) {
-      return base; // 未配置：unconfigured
+      return base; // 未配置或相对路径：unconfigured
     }
     base.wordsUri = wordsUri;
     base.wordsFileLabel = wordsUri.fsPath;
@@ -110,7 +122,7 @@ export class LexiconLoader {
     }
     base.wordCount = parsed.words.length;
 
-    // 构建自动机（带缓存）
+    // 构建自动机（内存热缓存 + 持久化缓存）
     let mtimeMs = 0;
     try {
       const stat = await vscode.workspace.fs.stat(wordsUri);
@@ -118,17 +130,32 @@ export class LexiconLoader {
     } catch {
       mtimeMs = 0;
     }
-    const cacheKey = `${wordsUri.fsPath}|${mtimeMs}|${config.caseSensitive ? 1 : 0}`;
+    const cacheKey: MatcherCacheKey = {
+      fsPath: wordsUri.fsPath,
+      mtimeMs,
+      caseSensitive: config.caseSensitive,
+    };
+    const keyString = `${cacheKey.fsPath}|${cacheKey.mtimeMs}|${cacheKey.caseSensitive ? 1 : 0}`;
     const cached = this.matcherCache.get(wordsUri.fsPath);
     let matcher: LexiconMatcher;
-    if (cached && cached.key === cacheKey) {
+    if (cached && cached.key === keyString) {
       matcher = cached.matcher;
-      this.logger.info('词库未变化，复用已缓存的匹配自动机');
+      this.logger.info('词库未变化，复用内存中已缓存的匹配自动机');
     } else {
-      const tBuild = performance.now();
-      matcher = createMatcher(parsed.words, config.caseSensitive);
-      this.logger.timing(`自动机构建（${matcher.wordCount} 词条）`, performance.now() - tBuild);
-      this.matcherCache.set(wordsUri.fsPath, { key: cacheKey, matcher });
+      const persisted = this.persistentCache
+        ? await this.persistentCache.get(cacheKey)
+        : null;
+      if (persisted) {
+        matcher = persisted;
+      } else {
+        const tBuild = performance.now();
+        const automaton = new AhoCorasick(normalizeWords(parsed.words, config.caseSensitive));
+        matcher = matcherFromAutomaton(automaton, config.caseSensitive);
+        this.logger.timing(`自动机构建（${matcher.wordCount} 词条）`, performance.now() - tBuild);
+        // 构建完成后异步写回持久化缓存，词库未变时下次启动免重建
+        this.persistentCache?.put(cacheKey, automaton);
+      }
+      this.matcherCache.set(wordsUri.fsPath, { key: keyString, matcher });
       this.evictMatcherCache();
     }
 
@@ -141,7 +168,7 @@ export class LexiconLoader {
 
     // 替换词库
     let replacementMap = new Map<string, string>();
-    const replacementsUri = this.resolveFileUri(folder, config.replacementsFile);
+    const replacementsUri = this.resolveFileUri(config.replacementsFile);
     if (replacementsUri) {
       base.replacementsUri = replacementsUri;
       try {
