@@ -24,7 +24,7 @@ export interface StatusBarState {
 const TEXT_BY_KIND: Record<DetectorStatusKind, string> = {
   disabled: '$(eye-closed) 已禁用',
   notApplicable: '$(eye-closed) 不适用',
-  unconfigured: '$(eye-closed) 无可用配置',
+  unconfigured: '$(wrench) 无可用配置',
   lexiconError: '$(wrench) 初始化失败',
   scanning: '$(sync~spin) 正在检测敏感词',
   clean: '$(eye) 无匹配项',

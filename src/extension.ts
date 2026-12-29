@@ -27,7 +27,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ...registerCommands({ detector, blacklist: blacklistStore, logger })
   );
 
-  logger.info('扩展激活（onStartupFinished）');
+  logger.info('扩展激活');
   await detector.initialize();
 }
 

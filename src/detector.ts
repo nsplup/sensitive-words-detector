@@ -96,7 +96,7 @@ export class DetectorService implements vscode.Disposable {
     this.disposeListeners();
     this.clearPending();
     this.updateStatusBar();
-    this.logger.info('检测服务已挂起（全部工作区在黑名单中）');
+    this.logger.info('检测服务已挂起');
   }
 
   async resume(): Promise<void> {
@@ -731,7 +731,7 @@ export class DetectorService implements vscode.Disposable {
     if (!this.windowEnabled) {
       return {
         kind: 'disabled' as const,
-        textOverride: '$(circle-slash) 敏感词: 已关闭',
+        textOverride: '$(eye-closed) 已关闭',
         tooltipOverride: '当前窗口检测已关闭',
       };
     }
